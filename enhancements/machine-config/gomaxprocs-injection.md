@@ -74,14 +74,31 @@ As a platform engineer, I want to enable auto node sizing and have GOMAXPROCS au
         matchLabels:
           pools.operator.machineconfiguration.openshift.io/worker: ''
       containerRuntimeConfig:
-        containerGomaxprocsBehavior: Autosize
+        containerGomaxprocs:
+          behavior: Autosize
     ```
 
-2. The Machine Config Operator renders the CRI-O configuration setting `min_injected_gomaxprocs = 1`
+2. The Machine Config Operator renders the CRI-O configuration setting `min_injected_gomaxprocs = 4`,
+   the platform default minimum used when `autosize.minimum` is omitted
 
-3. CRI-O calculates GOMAXPROCS for each container as `max(ceil(cpu_request_in_cores * 2), 1)` and injects it as an environment variable before the container starts
+3. CRI-O calculates GOMAXPROCS for each container as `max(ceil(cpu_request_in_cores * 2), minimum)` and injects it as an environment variable before the container starts
 
 4. Go applications in containers automatically detect and use the injected GOMAXPROCS environment variable
+
+A cluster administrator who wants to choose the minimum themselves sets it explicitly, for example to
+restore the fully proportional behaviour (the default minimum of 4 flattens every request below
+2000m):
+
+```yaml
+      containerRuntimeConfig:
+        containerGomaxprocs:
+          behavior: Autosize
+          autosize:
+            minimum: 1
+```
+
+and a cluster administrator who wants injection off sets `behavior: None`, or omits the `containerGomaxprocs` field
+entirely (the current platform default is no injection).
 
 #### System Service GOMAXPROCS Configuration
 
@@ -94,28 +111,27 @@ As a platform engineer, I want to enable auto node sizing and have GOMAXPROCS au
       name: enable-system-gomaxprocs
     spec:
       autoSizingReserved: true
-      systemGomaxprocsBehavior: Autosize
+      systemGomaxprocs:
+        behavior: Autosize
       machineConfigPoolSelector:
         matchLabels:
           pools.operator.machineconfiguration.openshift.io/worker: ''
     ```
 
 2. The Machine Config Operator generates systemd drop-ins and scripts to:
-   - Calculate system reserved (if `autoSizingReserved: true`)
-   - Calculate GOMAXPROCS based on system reserved CPU
-   - Write both to `/etc/node-sizing.env`
+   - Calculate system reserved (if `autoSizingReserved: true`) from `/etc/node-sizing-enabled.env`
+   - Calculate GOMAXPROCS based on system reserved CPU and the configured minimum
+   - Write the computed GOMAXPROCS to `/run/system-gomaxprocs.env`
 
 3. The kubelet-auto-node-size service runs before kubelet and CRI-O start, writing (example for 8 CPU node):
    ```bash
-   SYSTEM_RESERVED_MEMORY=3.5Gi
-   SYSTEM_RESERVED_CPU=1.5
-   GOMAXPROCS=2
+   GOMAXPROCS=4
    ```
-   (GOMAXPROCS = ceil(1.5) = 2)
+   (GOMAXPROCS = max(ceil(1.5), 4) = 4 with a system reserved of 1.5 CPU and the default minimum)
 
-4. Both kubelet.service and crio.service source `/etc/node-sizing.env` and set `GOMAXPROCS` environment variable before starting
+4. Both kubelet.service and crio.service source `/run/system-gomaxprocs.env` through a systemd drop-in and set the `GOMAXPROCS` environment variable before starting
 
-**Note**: `systemGomaxprocsBehavior: Autosize` can be enabled independently of `autoSizingReserved`. If auto node sizing is disabled, GOMAXPROCS is still calculated based on the static system reserved values from `/etc/node-sizing-enabled.env`.
+**Note**: `systemGomaxprocs: {behavior: Autosize}` can be enabled independently of `autoSizingReserved`. If auto node sizing is disabled, GOMAXPROCS is still calculated based on the static system reserved values from `/etc/node-sizing-enabled.env`.
 
 #### Combined Example: Full Stack GOMAXPROCS Configuration
 
@@ -130,7 +146,8 @@ metadata:
   name: enable-full-gomaxprocs
 spec:
   autoSizingReserved: true              # Calculate system reserved dynamically
-  systemGomaxprocsBehavior: Autosize    # Set GOMAXPROCS for kubelet/CRI-O
+  systemGomaxprocs:                     # Set GOMAXPROCS for kubelet/CRI-O
+    behavior: Autosize
   machineConfigPoolSelector:
     matchLabels:
       pools.operator.machineconfiguration.openshift.io/worker: ''
@@ -145,7 +162,8 @@ spec:
     matchLabels:
       pools.operator.machineconfiguration.openshift.io/worker: ''
   containerRuntimeConfig:
-    containerGomaxprocsBehavior: Autosize
+    containerGomaxprocs:
+      behavior: Autosize
 ```
 
 After these configurations are applied and the machine config pool rolls out:
@@ -153,44 +171,70 @@ After these configurations are applied and the machine config pool rolls out:
 - kubelet and CRI-O start with `GOMAXPROCS=<calculated>` based on system reserved CPU
 - Containers start with `GOMAXPROCS=<calculated>` based on their CPU requests (burstable/best-effort only)
 
-**Examples** (all without CPU limits):
-- Container with `requests.cpu: 1500m`, no limit → `GOMAXPROCS=3` (ceil(1.5 * 2) = ceil(3.0) = 3)
-- Container with `requests.cpu: 250m`, no limit → `GOMAXPROCS=1` (ceil(0.25 * 2) = ceil(0.5) = 1)
-- Container with `requests.cpu: 100m`, no limit → `GOMAXPROCS=1` (ceil(0.1 * 2) = ceil(0.2) = 1)
-- Container with no CPU request (best-effort) → `GOMAXPROCS=1` (floor value)
+**Examples** (all without CPU limits, with the platform default minimum of 4):
+- Container with `requests.cpu: 1500m`, no limit → `GOMAXPROCS=4` (ceil(1.5 * 2) = 3, raised to the minimum)
+- Container with `requests.cpu: 250m`, no limit → `GOMAXPROCS=4` (ceil(0.25 * 2) = 1, raised to the minimum)
+- Container with `requests.cpu: 100m`, no limit → `GOMAXPROCS=4` (raised to the minimum)
+- Container with `requests.cpu: 2500m`, no limit → `GOMAXPROCS=5` (ceil(2.5 * 2) = 5, above the minimum)
+- Container with no CPU request (best-effort) → `GOMAXPROCS=4` (the minimum)
 - Container with CPU limit (any QoS class) → No injection (Go 1.25+ handles this)
+
+Below a 2000m request the injected value is the minimum, so the doubling is only observable above
+it. That trade-off is why the minimum is administrator-controlled rather than a single
+platform-wide constant: `autosize.minimum: 1` restores the proportional behaviour (1500m → 3),
+and a higher minimum bounds the worst case for small-request containers.
 
 ### API Extensions
 
 #### ContainerRuntimeConfig API
 
-A new field `containerGomaxprocsBehavior` is added to `ContainerRuntimeConfiguration` in `machineconfiguration.openshift.io/v1`:
+A new field `containerGomaxprocs` is added to `ContainerRuntimeConfiguration` in `machineconfiguration.openshift.io/v1`. It is a discriminated union: the `behavior` field selects how injection is configured.
 
 ```go
-// ContainerGomaxprocsBehaviorType specifies whether CRI-O should inject GOMAXPROCS into containers
+// ContainerGomaxprocsBehaviorType is the discriminator of ContainerGomaxprocsConfiguration
 type ContainerGomaxprocsBehaviorType string
 
 const (
-    // ContainerGomaxprocsBehaviorAutosize enables automatic GOMAXPROCS injection based on CPU requests
+    // ContainerGomaxprocsBehaviorAutosize lets the platform calculate GOMAXPROCS from each container's CPU request
     ContainerGomaxprocsBehaviorAutosize ContainerGomaxprocsBehaviorType = "Autosize"
-    // ContainerGomaxprocsBehaviorDisabled disables GOMAXPROCS injection
-    ContainerGomaxprocsBehaviorDisabled ContainerGomaxprocsBehaviorType = "Disabled"
+    // ContainerGomaxprocsBehaviorNone disables GOMAXPROCS injection
+    ContainerGomaxprocsBehaviorNone ContainerGomaxprocsBehaviorType = "None"
 )
+
+// ContainerGomaxprocsConfiguration is a discriminated union of the ways GOMAXPROCS injection is configured
+// +union
+// +kubebuilder:validation:XValidation:rule="self.behavior == 'Autosize' || !has(self.autosize)",message="autosize may only be set when behavior is Autosize"
+type ContainerGomaxprocsConfiguration struct {
+    // behavior is the discriminator which declares how GOMAXPROCS injection is configured
+    // +kubebuilder:validation:Enum=Autosize;None
+    // +required
+    // +unionDiscriminator
+    Behavior ContainerGomaxprocsBehaviorType `json:"behavior,omitempty"`
+
+    // autosize configures the platform's proportional GOMAXPROCS calculation, and is only
+    // permitted when behavior is "Autosize"
+    // +optional
+    // +unionMember
+    Autosize ContainerGomaxprocsAutosize `json:"autosize,omitzero"`
+}
+
+// ContainerGomaxprocsAutosize configures the proportional GOMAXPROCS calculation
+type ContainerGomaxprocsAutosize struct {
+    // minimum is the lowest GOMAXPROCS value injected into containers
+    // +kubebuilder:validation:Minimum=1
+    // +kubebuilder:validation:Maximum=1024
+    // +required
+    Minimum int64 `json:"minimum,omitempty"`
+}
 
 // ContainerRuntimeConfiguration defines the tuneables of the container runtime
 type ContainerRuntimeConfiguration struct {
     // ... existing fields ...
     
-    // containerGomaxprocsBehavior controls whether CRI-O automatically injects the GOMAXPROCS environment variable into containers
-    // based on their CPU resource requests.
-    // Valid values are "Autosize" and "Disabled".
-    // When set to "Autosize", CRI-O will automatically set GOMAXPROCS proportional to the container's CPU request,
-    // calculated as max(ceil(cpu_request_in_cores * 2), 1). This helps Go applications optimize their runtime parallelism
-    // based on the allocated CPU resources rather than the total node capacity.
-    // When set to "Disabled", GOMAXPROCS injection is disabled and containers will use Go's default behavior
-    // (GOMAXPROCS equals the number of CPUs available on the node).
-    // When omitted, this means no opinion and the platform is left to choose a reasonable default, which is subject to change over time.
-    // The current default is "Disabled".
+    // containerGomaxprocs configures the GOMAXPROCS value CRI-O injects into containers.
+    // When omitted, this means no opinion and the platform is left to choose a reasonable default,
+    // which is subject to change over time. The current default is to not inject GOMAXPROCS.
+    // Injection is gated by the GomaxprocsInjection feature gate: when the gate is disabled this field has no effect.
     //
     // Containers can override the injected GOMAXPROCS value by:
     // - Setting GOMAXPROCS in the container image Dockerfile (ENV GOMAXPROCS=...)
@@ -200,12 +244,11 @@ type ContainerRuntimeConfiguration struct {
     //
     // +openshift:enable:FeatureGate=GomaxprocsInjection
     // +optional
-    // +kubebuilder:validation:Enum=Autosize;Disabled
-    ContainerGomaxprocsBehavior ContainerGomaxprocsBehaviorType `json:"containerGomaxprocsBehavior,omitempty"`
+    ContainerGomaxprocs ContainerGomaxprocsConfiguration `json:"containerGomaxprocs,omitzero"`
 }
 ```
 
-The field is optional. When omitted, the platform chooses a reasonable default, which is subject to change over time. The current default is `Disabled`.
+The field is optional. When omitted, the platform chooses a reasonable default, which is subject to change over time. The current default is no injection. `Autosize` without an `autosize` block uses the platform default minimum (currently 4); `Autosize` with `autosize.minimum` uses the administrator's value; `None` disables injection explicitly.
 
 **Feature Gate**: This field is controlled by the `GomaxprocsInjection` feature gate:
 
@@ -225,7 +268,7 @@ const (
     // ...
     
     // GomaxprocsInjection enables automatic GOMAXPROCS injection for containers
-    // via ContainerRuntimeConfig.containerGomaxprocsBehavior
+    // via ContainerRuntimeConfig.containerGomaxprocs
     //
     // owner: @openshift/openshift-team-machine-config-operator
     // alpha: v4.18
@@ -234,50 +277,72 @@ const (
 )
 ```
 
-When the feature gate is disabled, the `containerGomaxprocsBehavior` field is ignored (validation passes but MCO does not render CRI-O configuration).
+When the feature gate is disabled, the `containerGomaxprocs` field is ignored (validation passes but MCO does not render CRI-O configuration).
 
-**Design note**: The API uses an enum (`Autosize`/`Disabled`) rather than exposing CRI-O's integer `min_injected_gomaxprocs` value directly because setting GOMAXPROCS based on CPU request is the correct behavior for how the Kubernetes scheduler bin-packs nodes. Exposing the raw integer would invite misconfiguration (e.g., setting a high static floor that ignores actual CPU requests). If future use cases require a configurable floor or multiplier, a new field can be added to the API without breaking compatibility.
+**Design note**: The API is a discriminated union whose members are the ways injection can be configured, rather than a bare integer copied into CRI-O's `min_injected_gomaxprocs`. The proportional calculation stays the platform's job, because setting GOMAXPROCS from the CPU request is the behaviour that matches how the scheduler bin-packs nodes, and the integer is exposed only as the `minimum` of that calculation, where the platform cannot choose a value on the administrator's behalf. The minimum is bounded (1-1024) so that a typo cannot ask every Go container on the node for an absurd number of Ps, and `None` expresses an explicit opt-out that does not depend on what the platform default happens to be. Future injection modes are added as new union members rather than as new sibling fields.
 
 #### KubeletConfig API
 
-A new field `systemGomaxprocsBehavior` is added to `KubeletConfig` in `machineconfiguration.openshift.io/v1` to control GOMAXPROCS configuration for kubelet and CRI-O:
+A new field `systemGomaxprocs` is added to `KubeletConfig` in `machineconfiguration.openshift.io/v1` to control GOMAXPROCS configuration for kubelet and CRI-O. It is a discriminated union: the `behavior` field selects how the system services are configured.
 
 ```go
-// SystemGomaxprocsBehaviorType specifies whether to automatically configure GOMAXPROCS for system services
+// SystemGomaxprocsBehaviorType is the discriminator of SystemGomaxprocsConfiguration
 type SystemGomaxprocsBehaviorType string
 
 const (
-    // SystemGomaxprocsBehaviorAutosize enables automatic GOMAXPROCS calculation based on system reserved CPU
+    // SystemGomaxprocsBehaviorAutosize lets the platform calculate system service GOMAXPROCS from the system reserved CPU
     SystemGomaxprocsBehaviorAutosize SystemGomaxprocsBehaviorType = "Autosize"
-    // SystemGomaxprocsBehaviorDisabled disables automatic GOMAXPROCS configuration for system services
-    SystemGomaxprocsBehaviorDisabled SystemGomaxprocsBehaviorType = "Disabled"
+    // SystemGomaxprocsBehaviorNone disables system service GOMAXPROCS configuration
+    SystemGomaxprocsBehaviorNone SystemGomaxprocsBehaviorType = "None"
 )
+
+// SystemGomaxprocsConfiguration is a discriminated union of the ways GOMAXPROCS is configured for
+// the kubelet and CRI-O system services
+// +union
+// +kubebuilder:validation:XValidation:rule="self.behavior == 'Autosize' || !has(self.autosize)",message="autosize may only be set when behavior is Autosize"
+type SystemGomaxprocsConfiguration struct {
+    // behavior is the discriminator which declares how system service GOMAXPROCS is configured
+    // +kubebuilder:validation:Enum=Autosize;None
+    // +required
+    // +unionDiscriminator
+    Behavior SystemGomaxprocsBehaviorType `json:"behavior,omitempty"`
+
+    // autosize configures the system service GOMAXPROCS calculation, and is only permitted when
+    // behavior is "Autosize"
+    // +optional
+    // +unionMember
+    Autosize SystemGomaxprocsAutosize `json:"autosize,omitzero"`
+}
+
+// SystemGomaxprocsAutosize configures the system service GOMAXPROCS calculation
+type SystemGomaxprocsAutosize struct {
+    // minimum is the lowest GOMAXPROCS value set for kubelet and CRI-O
+    // +kubebuilder:validation:Minimum=1
+    // +kubebuilder:validation:Maximum=1024
+    // +required
+    Minimum int64 `json:"minimum,omitempty"`
+}
 
 // KubeletConfig is the configuration object for the kubelet
 type KubeletConfig struct {
     // ... existing fields ...
     
-    // systemGomaxprocsBehavior controls whether the kubelet-auto-node-size service automatically configures
-    // GOMAXPROCS for kubelet and CRI-O system services based on the system reserved CPU allocation.
+    // systemGomaxprocs configures the GOMAXPROCS value the kubelet-auto-node-size service uses for
+    // kubelet and CRI-O system services, based on the system reserved CPU allocation.
     // GOMAXPROCS is calculated from system reserved CPU, which is determined dynamically by autoSizingReserved
     // when enabled, or from static system reserved values otherwise.
-    // Valid values are "Autosize" and "Disabled".
-    // When set to "Autosize", the GOMAXPROCS environment variable for kubelet and CRI-O is set to
-    // max(ceil(system_reserved_cpu), 1). This optimizes the runtime parallelism of these Go-based system
-    // services based on their CPU allocation rather than total node capacity.
-    // When set to "Disabled", automatic GOMAXPROCS configuration is disabled and the system services
-    // use Go's default behavior (GOMAXPROCS equals the number of CPUs available on the node).
-    // When omitted, this means no opinion and the platform is left to choose a reasonable default, which is subject to change over time.
-    // The current default is "Disabled".
+    // When omitted, this means no opinion and the platform is left to choose a reasonable default,
+    // which is subject to change over time. The current default is to not configure GOMAXPROCS.
+    // Configuration is gated by the GomaxprocsInjection feature gate: when the gate is disabled this
+    // field has no effect.
     //
     // +openshift:enable:FeatureGate=GomaxprocsInjection
     // +optional
-    // +kubebuilder:validation:Enum=Autosize;Disabled
-    SystemGomaxprocsBehavior SystemGomaxprocsBehaviorType `json:"systemGomaxprocsBehavior,omitempty"`
+    SystemGomaxprocs SystemGomaxprocsConfiguration `json:"systemGomaxprocs,omitzero"`
 }
 ```
 
-The field is optional. When omitted, the platform chooses a reasonable default, which is subject to change over time. The current default is `Disabled`.
+The field is optional. When omitted, the platform chooses a reasonable default, which is subject to change over time. The current default is no configuration. `Autosize` without an `autosize` block uses the platform default minimum (currently 4); `Autosize` with `autosize.minimum` uses the administrator's value; `None` disables configuration explicitly.
 
 **Feature Gate**: This field is controlled by the `GomaxprocsInjection` feature gate (same gate as container injection):
 
@@ -287,8 +352,8 @@ const (
     // ...
     
     // GomaxprocsInjection enables automatic GOMAXPROCS configuration for:
-    // - Containers: via ContainerRuntimeConfig.containerGomaxprocsBehavior
-    // - System services: via KubeletConfig.systemGomaxprocsBehavior
+    // - Containers: via ContainerRuntimeConfig.containerGomaxprocs
+    // - System services: via KubeletConfig.systemGomaxprocs
     //
     // owner: @openshift/openshift-team-machine-config-operator
     // alpha: v4.18
@@ -297,7 +362,7 @@ const (
 )
 ```
 
-When the feature gate is disabled, the `systemGomaxprocsBehavior` field is ignored (validation passes but MCO does not render node sizing configuration).
+When the feature gate is disabled, the `systemGomaxprocs` field is ignored (validation passes but MCO does not render node sizing configuration).
 
 **Note**: System reserved is the CPU allocation FOR system services (kubelet, CRI-O, systemd, sshd, udev, journald, etc.). GOMAXPROCS is set to match the parallelism available within this allocation, while cgroups enforce the actual CPU time limit.
 
@@ -313,7 +378,7 @@ This is the primary deployment model for this feature. Both the ContainerRuntime
 
 #### Single-node Deployments or MicroShift
 
-**Single-node OpenShift (SNO)**: This feature works on SNO with no additional resource overhead. The ContainerRuntimeConfig and KubeletConfig reconciliation happens once at node startup and has negligible CPU/memory impact. System service GOMAXPROCS configuration via `systemGomaxprocsBehavior: Autosize` is particularly beneficial on SNO where system reserved values may vary significantly based on the single node's capacity.
+**Single-node OpenShift (SNO)**: This feature works on SNO with no additional resource overhead. The ContainerRuntimeConfig and KubeletConfig reconciliation happens once at node startup and has negligible CPU/memory impact. System service GOMAXPROCS configuration via `systemGomaxprocs: {behavior: Autosize}` is particularly beneficial on SNO where system reserved values may vary significantly based on the single node's capacity.
 
 **MicroShift**: This feature is not applicable to MicroShift, which does not use the Machine Config Operator, ContainerRuntimeConfig API, or KubeletConfig API. MicroShift administrators can configure CRI-O's `min_injected_gomaxprocs` directly via the CRI-O configuration file if desired, but system service GOMAXPROCS would require manual configuration.
 
@@ -325,66 +390,69 @@ This feature is available in OKE. The ContainerRuntimeConfig and KubeletConfig A
 
 #### Container GOMAXPROCS Injection (CRI-O)
 
-CRI-O's GOMAXPROCS injection feature (https://github.com/cri-o/cri-o/pull/9860) uses the `min_injected_gomaxprocs` configuration option as a floor value. When set to a value greater than 0, CRI-O enables the injection hook and uses that value as the minimum GOMAXPROCS. The calculation formula is `max(ceil(cpu_request_in_cores * 2), min_injected_gomaxprocs)`.
+CRI-O's GOMAXPROCS injection feature (https://github.com/cri-o/cri-o/pull/9860) uses the `min_injected_gomaxprocs` configuration option as a minimum. When set to a value greater than 0, CRI-O enables the injection hook and uses that value as the minimum GOMAXPROCS. The calculation formula is `max(ceil(cpu_request_in_cores * 2), min_injected_gomaxprocs)`.
 
 **Rationale for doubling**: Doubling the CPU request reduces the likelihood the Go runtime will throttle itself in cases where there is excess CPU capacity beyond the request, allowing applications to burst when CPU is available.
 
 **Behavior for edge cases:**
-- Container with no CPU request (best-effort QoS): Receives the floor value directly (`GOMAXPROCS=1`)
+- Container with no CPU request (best-effort QoS): Receives the minimum directly (`GOMAXPROCS=4` with the platform default minimum)
 - Container with any CPU limit: CRI-O **skips injection entirely**, regardless of QoS class. This includes:
   - Guaranteed pods (requests = limits)
   - Burstable pods with both request and limit set
   - Pods with only a limit (request defaults to limit)
   
   Go 1.25+ automatically derives GOMAXPROCS from the cgroup CPU quota, making injection redundant and potentially incorrect for limited containers.
-- Container with CPU request < 500m and no limit: Receives `GOMAXPROCS=1` (e.g., 250m: ceil(0.25 * 2) = ceil(0.5) = 1)
+- Container with CPU request below `minimum / 2` and no limit: Receives `minimum` (e.g., 250m with the default minimum: ceil(0.25 * 2) = ceil(0.5) = 1)
 - Pod with `skip-gomaxprocs.crio.io` annotation: CRI-O skips injection for that pod even when enabled globally
 
 The Machine Config Operator will:
-1. Translate `containerGomaxprocsBehavior: Autosize` to `min_injected_gomaxprocs = 1` in CRI-O config
-2. Translate `containerGomaxprocsBehavior: Disabled` to `min_injected_gomaxprocs = 0` (or omit the setting)
-3. Apply the configuration via the standard MCO reconciliation process
-4. If the feature gate is disabled, the field is silently ignored and CRI-O config remains unchanged
+1. Translate `containerGomaxprocs: {behavior: Autosize}` to `min_injected_gomaxprocs = <platform default minimum>` (currently 4) in CRI-O config
+2. Translate `containerGomaxprocs: {behavior: Autosize, autosize: {minimum: N}}` to `min_injected_gomaxprocs = N`
+3. Translate `containerGomaxprocs: {behavior: None}` to `min_injected_gomaxprocs = 0` (or omit the setting)
+4. Apply the configuration via the standard MCO reconciliation process
+5. If the feature gate is disabled, the field is silently ignored and CRI-O config remains unchanged
 
 #### System Service GOMAXPROCS Configuration (Kubelet and CRI-O)
 
-When `systemGomaxprocsBehavior: Autosize` is set in KubeletConfig, the kubelet-auto-node-size service will:
+When `systemGomaxprocs: {behavior: Autosize}` is set in KubeletConfig, the kubelet-auto-node-size service will:
 
 1. Run after system reserved calculation (either from auto node sizing or from static values)
 2. Calculate GOMAXPROCS for kubelet and CRI-O based on the system reserved CPU
-3. Write the values to `/etc/node-sizing.env` alongside system reserved values
+3. Write the computed GOMAXPROCS to `/run/system-gomaxprocs.env`, which the kubelet and CRI-O drop-ins source
 
 **Calculation formula**: 
-```
+```bash
 # In OpenShift, system reserved is the CPU slice allocated TO system services
 # (kubelet, CRI-O, systemd, sshd, udev, etc.), not reserved away from them.
 # GOMAXPROCS should represent the parallelism available within this allocation.
 # Using ceil allows maximum parallelism while cgroups enforce the actual CPU time limit.
-gomaxprocs = max(ceil(system_reserved_cpu), 1)
+gomaxprocs = max(ceil(system_reserved_cpu), minimum)
 ```
 
-**Rationale for ceil**: Using `ceil` allows kubelet and CRI-O to utilize available parallelism within the system reserved slice. For example, with 1.5 CPU reserved, `GOMAXPROCS=2` allows 2-way parallelism while cgroups limit actual CPU time to 1.5 CPU-seconds per period.
+**Rationale for ceil**: Using `ceil` allows kubelet and CRI-O to utilize available parallelism within the system reserved slice. For example, with 4.5 CPU reserved, `GOMAXPROCS=5` allows 5-way parallelism while cgroups limit actual CPU time to 4.5 CPU-seconds per period.
 
-**Example calculations**:
-- Node with 8 CPUs, system reserved = 0.5 CPU → kubelet/CRI-O GOMAXPROCS = 1 (ceil(0.5) = 1)
-- Node with 8 CPUs, system reserved = 1.2 CPU → kubelet/CRI-O GOMAXPROCS = 2 (ceil(1.2) = 2)
-- Node with 8 CPUs, system reserved = 2.8 CPU → kubelet/CRI-O GOMAXPROCS = 3 (ceil(2.8) = 3)
-- Node with 4 CPUs, system reserved = 0.2 CPU → kubelet/CRI-O GOMAXPROCS = 1 (ceil(0.2) = 1)
-- Node with 4 CPUs, system reserved = 0.8 CPU → kubelet/CRI-O GOMAXPROCS = 1 (ceil(0.8) = 1)
-- Node with 2 CPUs, system reserved = 0.5 CPU → kubelet/CRI-O GOMAXPROCS = 1 (ceil(0.5) = 1)
+**Example calculations** (with the platform default minimum of 4):
+- Node with 8 CPUs, system reserved = 0.5 CPU → kubelet/CRI-O GOMAXPROCS = 4 (ceil(0.5) = 1, raised to the minimum)
+- Node with 8 CPUs, system reserved = 1.2 CPU → kubelet/CRI-O GOMAXPROCS = 4 (ceil(1.2) = 2, raised to the minimum)
+- Node with 8 CPUs, system reserved = 4.5 CPU → kubelet/CRI-O GOMAXPROCS = 5 (ceil(4.5) = 5)
+- Node with 4 CPUs, system reserved = 0.2 CPU → kubelet/CRI-O GOMAXPROCS = 4 (raised to the minimum)
+- Node with 2 CPUs, system reserved = 0.5 CPU → kubelet/CRI-O GOMAXPROCS = 4 (raised to the minimum)
 
 **Integration with auto node sizing**:
 - If `autoSizingReserved: true` is set, system reserved is calculated dynamically by the auto node sizing script
 - If `autoSizingReserved: false`, system reserved uses the static values from `/etc/node-sizing-enabled.env`
-- In both cases, `systemGomaxprocsBehavior: Autosize` uses whatever system reserved value is available to calculate GOMAXPROCS
+- In both cases, `systemGomaxprocs: {behavior: Autosize}` uses whatever system reserved value is available to calculate GOMAXPROCS
 
-The `/etc/node-sizing.env` file format is extended to include:
+The MCO writes `/etc/system-gomaxprocs.env` with the configured behavior and, when set, the minimum:
 ```bash
-SYSTEM_RESERVED_MEMORY=3.5Gi
-SYSTEM_RESERVED_CPU=1.5
-GOMAXPROCS=2
+SYSTEM_GOMAXPROCS_BEHAVIOR=Autosize
+SYSTEM_GOMAXPROCS_MINIMUM=4
 ```
-(GOMAXPROCS = ceil(1.5) = 2)
+and the node-sizing service writes the computed value to `/run/system-gomaxprocs.env`:
+```bash
+GOMAXPROCS=4
+```
+(GOMAXPROCS = max(ceil(1.5), 4) = 4 for a system reserved of 1.5 CPU and the default minimum)
 
 The kubelet and CRI-O systemd service files will be updated to source this environment file and set `GOMAXPROCS` before starting the respective processes.
 
@@ -406,7 +474,7 @@ In all cases, applications retain control and can override the injected value.
 
 **Risk**: Incorrect GOMAXPROCS calculation for kubelet/CRI-O could degrade system service performance.
 
-**Mitigation**: The calculation is simple and straightforward (`ceil(system_reserved_cpu)`), setting GOMAXPROCS to match the parallelism available within the system reserved CPU allocation. The feature is opt-in via `systemGomaxprocsBehavior: Autosize`, so clusters can disable it by omitting the field or setting it to `Disabled`. Additionally, the formula ensures GOMAXPROCS is at least 1, preventing invalid values. Using `ceil` allows better parallelism utilization while cgroups enforce the actual CPU time limits.
+**Mitigation**: The calculation is simple and straightforward (`max(ceil(system_reserved_cpu), minimum)`), setting GOMAXPROCS to match the parallelism available within the system reserved CPU allocation. The feature is opt-in via `systemGomaxprocs: {behavior: Autosize}`, so clusters can disable it by omitting the field or setting `behavior: None`. Additionally, the formula ensures GOMAXPROCS is at least the minimum (currently 4), preventing invalid values. Using `ceil` allows better parallelism utilization while cgroups enforce the actual CPU time limits.
 
 **Risk**: The kubelet-auto-node-size service runs before kubelet/CRI-O start, so any failure in the service could delay or prevent node startup.
 
@@ -423,25 +491,26 @@ In all cases, applications retain control and can override the injected value.
 - **GA default flip impact**: If this feature graduates to GA with `Autosize` as the platform default, it creates a **silent behavior change on upgrade** for existing clusters:
   
   **What changes:**
-  - Every cluster that does not explicitly set `Disabled` will start injecting GOMAXPROCS on upgrade
-  - All burstable and best-effort pods without CPU limits will receive `GOMAXPROCS = ceil(2 * request)` instead of defaulting to node CPU count
+  - Every cluster that does not explicitly set `containerGomaxprocs: {behavior: None}` will start injecting GOMAXPROCS on upgrade
+  - All burstable and best-effort pods without CPU limits will receive `GOMAXPROCS = max(ceil(2 * request), minimum)` instead of defaulting to node CPU count
   - Only workloads that DON'T explicitly set GOMAXPROCS are affected (i.e., the ones relying on Go's default behavior)
   
   **Risk scenarios:**
-  - Go service with 500m CPU request, no limit, no explicit GOMAXPROCS: Changes from `GOMAXPROCS = node CPU count` (e.g., 8 or 16) to `GOMAXPROCS = 1`
+  - Go service with 500m CPU request, no limit, no explicit GOMAXPROCS: Changes from `GOMAXPROCS = node CPU count` (e.g., 8 or 16) to `GOMAXPROCS = 4` with the platform default minimum
   - Could cause performance degradation for services that were unknowingly benefiting from excess parallelism
   - Testing in pre-production may not catch this if test clusters have different node sizes than production
   
   **Mitigations:**
   - Applications with explicit GOMAXPROCS settings (via Dockerfile ENV, pod spec, or `runtime.GOMAXPROCS()`) are unaffected
   - Pod-level opt-out via `skip-gomaxprocs.crio.io` annotation
-  - Cluster-wide opt-out via `containerGomaxprocsBehavior: Disabled`
+  - Cluster-wide opt-out via `containerGomaxprocs: {behavior: None}`
+  - Cluster-wide raise of the minimum via `containerGomaxprocs: {behavior: Autosize, autosize: {minimum: N}}`, which bounds the worst case for small-request containers
 
 #### System Service GOMAXPROCS
 
 - **Additional systemd service dependency**: The kubelet-auto-node-size service becomes a hard dependency for kubelet and CRI-O startup. If the service fails, it could delay node readiness. However, the service is designed to be fast and fail-safe (falls back to no GOMAXPROCS on error).
 
-- **Tight coupling with auto node sizing**: While `systemGomaxprocsBehavior: Autosize` can work independently, it shares the same systemd service and configuration files as auto node sizing, creating an implicit coupling. This means bugs in the auto node sizing script could affect GOMAXPROCS calculation even when `autoSizingReserved: false`.
+- **Tight coupling with auto node sizing**: While `systemGomaxprocs: {behavior: Autosize}` can work independently, it shares the same systemd service and configuration files as auto node sizing, creating an implicit coupling. This means bugs in the auto node sizing script could affect GOMAXPROCS calculation even when `autoSizingReserved: false`.
 
 - **Limited testing coverage for system services**: Unlike container GOMAXPROCS which affects many workloads and gets broad testing, system service GOMAXPROCS only affects kubelet and CRI-O, making it harder to detect edge cases or performance regressions across different node sizes and workloads.
 
@@ -451,16 +520,16 @@ In all cases, applications retain control and can override the injected value.
 
 #### GA Default Behavior
 
-**Question**: Should the platform default at GA be `Autosize` or `Disabled`?
+**Question**: Should the platform default at GA be `Autosize` or `None`?
 
-**Context**: During Tech Preview, the feature is opt-in via feature gate. At GA, we need to decide the default value when users don't explicitly configure `containerGomaxprocsBehavior`.
+**Context**: During Tech Preview, the feature is opt-in via feature gate. At GA, we need to decide the default `gomaxprocs` type when users don't explicitly configure it.
 
 **Option 1 - Default to `Autosize`**:
 - **Pros**: Better out-of-box experience for new deployments; workloads automatically optimized
 - **Cons**: Silent behavior change on upgrade for existing clusters; workloads relying on default `GOMAXPROCS = node CPU count` will switch to `ceil(2 * request)`
 - **Upgrade impact**: Requires upgrade planning and testing for existing clusters
 
-**Option 2 - Default to `Disabled`**:
+**Option 2 - Default to `None`**:
 - **Pros**: Safer upgrade path; no silent behavior changes; predictable behavior
 - **Cons**: Requires manual opt-in to benefit; new deployments miss optimization unless configured
 - **Upgrade impact**: Minimal; behavior only changes for clusters that explicitly opt-in
@@ -478,47 +547,49 @@ In all cases, applications retain control and can override the injected value.
 ### Container GOMAXPROCS Injection Tests
 
 **Unit tests** (Machine Config Operator):
-- Field validation: Accepts `Autosize` and `Disabled`, rejects invalid values
-- CRI-O config rendering: Correctly translates API field to `min_injected_gomaxprocs` setting
+- Field validation: Accepts `Autosize` and `None`, rejects invalid types, rejects `autosize` when the type is not `Autosize`, and rejects an `autosize.minimum` outside 1-1024
+- CRI-O config rendering: Correctly translates API field to `min_injected_gomaxprocs` setting, including the `autosize.minimum` override and the platform default when `autosize` is omitted
 
 **Integration tests**:
-- Verify ContainerRuntimeConfig with `containerGomaxprocsBehavior: Autosize` renders correct CRI-O configuration
-- Verify ContainerRuntimeConfig with `containerGomaxprocsBehavior: Disabled` omits or sets `min_injected_gomaxprocs = 0`
+- Verify ContainerRuntimeConfig with `containerGomaxprocs: {behavior: Autosize}` renders `min_injected_gomaxprocs = 4`
+- Verify ContainerRuntimeConfig with `containerGomaxprocs: {behavior: Autosize, autosize: {minimum: 6}}` renders `min_injected_gomaxprocs = 6`
+- Verify ContainerRuntimeConfig with `containerGomaxprocs: {behavior: None}` omits or sets `min_injected_gomaxprocs = 0`
 - Verify feature gate enforcement: field is ignored when `GomaxprocsInjection` feature gate is disabled
 
 **E2E tests**:
 - Deploy ContainerRuntimeConfig with injection enabled, verify GOMAXPROCS is set in burstable containers with CPU requests but no limits
 - Deploy ContainerRuntimeConfig with injection disabled, verify GOMAXPROCS is not injected
 - Verify containers with explicit GOMAXPROCS environment variable use their own value (not injected)
-- Verify best-effort containers (no CPU request) receive the floor value (GOMAXPROCS=1)
+- Verify best-effort containers (no CPU request) receive the minimum (GOMAXPROCS=4 with the platform default, or the configured `autosize.minimum`)
 - Verify containers with CPU limits do not receive GOMAXPROCS injection (any QoS class)
 - Verify Guaranteed pods (requests = limits) do not receive GOMAXPROCS injection
 
 ### System Service GOMAXPROCS Tests
 
 **Unit tests** (Machine Config Operator):
-- Field validation: `systemGomaxprocsBehavior` accepts `Autosize` and `Disabled`, rejects invalid values
-- Script generation: Verify auto node sizing script correctly calculates GOMAXPROCS from system reserved CPU
-- Environment file rendering: Verify `/etc/node-sizing.env` includes GOMAXPROCS when `systemGomaxprocsBehavior: Autosize`
+- Field validation: `systemGomaxprocs` accepts `Autosize` and `None`, rejects invalid behaviors, rejects `autosize` when the behavior is not `Autosize`, and rejects an `autosize.minimum` outside 1-1024
+- Script generation: Verify auto node sizing script correctly calculates GOMAXPROCS from system reserved CPU, including the `autosize.minimum` override
+- Environment file rendering: Verify the system GOMAXPROCS environment file is written when `systemGomaxprocs: {behavior: Autosize}`
 
 **Integration tests**:
-- Verify KubeletConfig with `systemGomaxprocsBehavior: Autosize` and `autoSizingReserved: true` calculates both system reserved and GOMAXPROCS
-- Verify KubeletConfig with `systemGomaxprocsBehavior: Autosize` and `autoSizingReserved: false` uses static system reserved but calculates GOMAXPROCS
-- Verify KubeletConfig with `systemGomaxprocsBehavior: Disabled` does not write GOMAXPROCS to environment file
-- Verify KubeletConfig with `systemGomaxprocsBehavior` omitted does not write GOMAXPROCS to environment file
+- Verify KubeletConfig with `systemGomaxprocs: {behavior: Autosize}` and `autoSizingReserved: true` calculates both system reserved and GOMAXPROCS
+- Verify KubeletConfig with `systemGomaxprocs: {behavior: Autosize}` and `autoSizingReserved: false` uses static system reserved but calculates GOMAXPROCS
+- Verify KubeletConfig with `systemGomaxprocs: {behavior: Autosize, autosize: {minimum: 2}}` renders `SYSTEM_GOMAXPROCS_MINIMUM=2`
+- Verify KubeletConfig with `systemGomaxprocs: {behavior: None}` does not write GOMAXPROCS to environment file
+- Verify KubeletConfig with `systemGomaxprocs` omitted does not write GOMAXPROCS to environment file
 - Verify systemd service ordering: kubelet-auto-node-size runs before kubelet and CRI-O
 
 **E2E tests**:
-- Deploy KubeletConfig with `systemGomaxprocsBehavior: Autosize`, verify kubelet process has GOMAXPROCS set in environment
-- Deploy KubeletConfig with `systemGomaxprocsBehavior: Autosize`, verify CRI-O process has GOMAXPROCS set in environment
-- Verify GOMAXPROCS value matches calculation: `ceil(system_reserved_cpu)`
+- Deploy KubeletConfig with `systemGomaxprocs: {behavior: Autosize}`, verify kubelet process has GOMAXPROCS set in environment
+- Deploy KubeletConfig with `systemGomaxprocs: {behavior: Autosize}`, verify CRI-O process has GOMAXPROCS set in environment
+- Verify GOMAXPROCS value matches calculation: `max(ceil(system_reserved_cpu), minimum)`
 - Verify GOMAXPROCS updates when system reserved changes (e.g., node resized or auto sizing recalculates)
 - Test with various node sizes (2, 4, 8, 16, 32 CPUs) to verify calculation across range
 
 **Upgrade tests**:
 - Verify upgrade from version without feature to version with feature (feature gate disabled) has no impact
 - Verify upgrade with feature gate enabled transitions smoothly
-- Verify existing auto node sizing deployments (without `systemGomaxprocsBehavior`) continue to work unchanged
+- Verify existing auto node sizing deployments (without `systemGomaxprocs`) continue to work unchanged
 
 ## Graduation Criteria
 
@@ -539,7 +610,7 @@ In all cases, applications retain control and can override the injected value.
 - Available by default in all cluster profiles
 - **Decision on GA default behavior**: Based on Tech Preview feedback, choose between:
   - **Option 1 (Autosize by default)**: Platform default is `Autosize`, optimizing new deployments automatically but requiring upgrade planning for existing clusters
-  - **Option 2 (Disabled by default)**: Platform default is `Disabled`, providing safer upgrades but requiring manual opt-in for optimization
+  - **Option 2 (None by default)**: Platform default is `None`, providing safer upgrades but requiring manual opt-in for optimization
   - Decision criteria should include:
     - Measured performance impact (positive and negative) from Tech Preview deployments
     - Percentage of workloads in the field that would be affected (burstable without limits and without explicit GOMAXPROCS)
@@ -558,7 +629,7 @@ Not applicable. This is a new feature with no deprecation planned.
   - CRI-O only injects GOMAXPROCS if no environment variable is already set
   - Applications that explicitly set GOMAXPROCS (via Dockerfile ENV, pod spec, or `runtime.GOMAXPROCS()`) are unaffected
   - Pod-level opt-out via `skip-gomaxprocs.crio.io` annotation
-  - If the default remains `Disabled` at GA, no behavior change occurs on upgrade
+  - If the default remains `None` at GA, no behavior change occurs on upgrade
 
 **Downgrades**: 
 - Downgrading to a version without this feature or with the feature gate disabled will cause the field to be ignored in the API and CRI-O will stop injecting GOMAXPROCS
@@ -605,7 +676,7 @@ This enhancement adds a new field to the existing ContainerRuntimeConfig CRD but
 *System Service GOMAXPROCS:*
 - Invalid enum value in API: Admission validation rejects the KubeletConfig
 - kubelet-auto-node-size service fails: kubelet/CRI-O start without GOMAXPROCS set, use Go defaults (safe fallback)
-- System reserved CPU is 0 or invalid: GOMAXPROCS calculation returns 1 (floor value), logged to systemd journal
+- System reserved CPU is 0 or invalid: an invalid quantity fails the calculation and no `GOMAXPROCS` is written (logged to systemd journal); a reservation that rounds to 0 is raised to the minimum
 - Feature gate disabled but field set: Field is silently ignored, no impact on cluster
 
 **Observability without status fields**:
@@ -622,7 +693,7 @@ ContainerRuntimeConfig and KubeletConfig do not have status subresources. Config
    ```bash
    oc get containerruntimeconfig -o yaml
    ```
-   Look for `containerGomaxprocsBehavior: Autosize`
+   Look for `containerGomaxprocs: {behavior: Autosize}`
 
 2. Verify CRI-O configuration on node:
    ```bash
@@ -630,7 +701,7 @@ ContainerRuntimeConfig and KubeletConfig do not have status subresources. Config
    chroot /host
    grep min_injected_gomaxprocs /etc/crio/crio.conf.d/*
    ```
-   Expected: `min_injected_gomaxprocs = 1`
+   Expected: `min_injected_gomaxprocs = 4`, or the configured `autosize.minimum`
 
 3. Check container environment:
    ```bash
@@ -651,7 +722,8 @@ ContainerRuntimeConfig and KubeletConfig do not have status subresources. Config
        matchLabels:
          pools.operator.machineconfiguration.openshift.io/worker: ''
      containerRuntimeConfig:
-       containerGomaxprocsBehavior: Disabled
+       gomaxprocs:
+         type: None
    ```
 
 2. Wait for MachineConfigPool to roll out updated configuration
@@ -669,21 +741,20 @@ ContainerRuntimeConfig and KubeletConfig do not have status subresources. Config
    ```bash
    oc get kubeletconfig -o yaml
    ```
-   Look for `systemGomaxprocsBehavior: Autosize`
+   Look for `systemGomaxprocs: {behavior: Autosize}`
 
 2. Verify node sizing configuration:
    ```bash
    oc debug node/<node-name>
    chroot /host
-   cat /etc/node-sizing.env
+   cat /etc/system-gomaxprocs.env   # configured behavior and minimum
+   cat /run/system-gomaxprocs.env   # computed GOMAXPROCS
    ```
    Expected output should include:
    ```bash
-   SYSTEM_RESERVED_MEMORY=3.5Gi
-   SYSTEM_RESERVED_CPU=1.5
-   GOMAXPROCS=2
+   GOMAXPROCS=4
    ```
-   (GOMAXPROCS = ceil(1.5) = 2)
+   (GOMAXPROCS = max(ceil(1.5), 4) = 4 for a system reserved of 1.5 CPU)
 
 3. Check kubelet process environment:
    ```bash
@@ -710,7 +781,8 @@ ContainerRuntimeConfig and KubeletConfig do not have status subresources. Config
    metadata:
      name: disable-system-gomaxprocs
    spec:
-     systemGomaxprocsBehavior: Disabled
+     systemGomaxprocs:
+       behavior: None
      machineConfigPoolSelector:
        matchLabels:
          pools.operator.machineconfiguration.openshift.io/worker: ''
@@ -731,23 +803,23 @@ ContainerRuntimeConfig and KubeletConfig do not have status subresources. Config
   - Container has a CPU limit set (injection is skipped for any pod with a limit)
   - Pod is Guaranteed QoS (requests = limits, so has a CPU limit)
   - Feature gate is disabled
-  - CRI-O config does not have `min_injected_gomaxprocs = 1`
+  - CRI-O config does not have `min_injected_gomaxprocs = 4`
   - Pod has `skip-gomaxprocs.crio.io` annotation set
-- **Wrong GOMAXPROCS value in container**: Verify CPU request matches expected value using formula `ceil(request * 2)`, check for explicit GOMAXPROCS in pod spec overriding injection
+- **Wrong GOMAXPROCS value in container**: Verify CPU request matches expected value using formula `max(ceil(request * 2), minimum)`, check for explicit GOMAXPROCS in pod spec overriding injection
 - **Container using default GOMAXPROCS (= node CPU count)**: Container likely has a CPU limit set (even Guaranteed pods skip injection), or explicit override in pod/image
 
 #### System Service GOMAXPROCS Issues
 
 - **GOMAXPROCS not set for kubelet/CRI-O**: Most likely causes:
-  - `systemGomaxprocsBehavior: Disabled` or not set in KubeletConfig
+  - `systemGomaxprocs: {behavior: None}` or not set in KubeletConfig
   - kubelet-auto-node-size service failed to run (check `systemctl status kubelet-auto-node-size`)
-  - `/etc/node-sizing.env` file missing or malformed
-  - systemd service files not updated to source environment file
+  - `/run/system-gomaxprocs.env` file missing or malformed
+  - systemd service files not updated to source the environment file
 - **Wrong GOMAXPROCS value for system services**: 
-  - Verify system reserved CPU is calculated correctly in `/etc/node-sizing.env`
-  - Check calculation: `GOMAXPROCS = ceil(system_reserved_cpu)`
-  - For 8 CPU node with 1.5 system reserved: expected GOMAXPROCS = 2 (ceil(1.5) = 2)
-  - For 4 CPU node with 0.5 system reserved: expected GOMAXPROCS = 1 (ceil(0.5) = 1)
+  - Verify system reserved CPU is calculated correctly in `/etc/node-sizing-enabled.env`
+  - Check calculation: `GOMAXPROCS = max(ceil(system_reserved_cpu), minimum)`
+  - For 8 CPU node with 1.5 system reserved: expected GOMAXPROCS = 4 (ceil(1.5) = 2, raised to the minimum)
+  - For 4 CPU node with 0.5 system reserved: expected GOMAXPROCS = 4 (raised to the minimum)
 - **GOMAXPROCS not updating after node resize**:
   - Node rebooted but kubelet-auto-node-size service didn't recalculate (check service logs)
   - System reserved values stale in `/etc/node-sizing-enabled.env` (if auto sizing disabled)
@@ -766,9 +838,9 @@ A dedicated GOMAXPROCS CR could centralize both container and system service con
 
 **Rejected**: Each field belongs in the CR that owns the underlying configuration it controls:
 
-- **ContainerRuntimeConfig**: `containerGomaxprocsBehavior` configures CRI-O's `min_injected_gomaxprocs` setting, which is a CRI-O configuration field. ContainerRuntimeConfig is the standard API for editing CRI-O configuration, so this is the natural home.
+- **ContainerRuntimeConfig**: `gomaxprocs` configures CRI-O's `min_injected_gomaxprocs` setting, which is a CRI-O configuration field. ContainerRuntimeConfig is the standard API for editing CRI-O configuration, so this is the natural home.
 
-- **KubeletConfig**: `systemGomaxprocsBehavior` controls GOMAXPROCS for system services via systemd drop-ins rather than kubelet configuration directly. However, KubeletConfig already owns the closely related `autoSizingReserved` field, which established KubeletConfig as the owner of system slice resource configuration (even though kubelet is only the entity that applies the system reserved values, not the only service affected by them). GOMAXPROCS for system services is calculated from the same system reserved CPU values and delivered through the same kubelet-auto-node-size service, so KubeletConfig is the consistent place for it.
+- **KubeletConfig**: `systemGomaxprocs` controls GOMAXPROCS for system services via systemd drop-ins rather than kubelet configuration directly. However, KubeletConfig already owns the closely related `autoSizingReserved` field, which established KubeletConfig as the owner of system slice resource configuration (even though kubelet is only the entity that applies the system reserved values, not the only service affected by them). GOMAXPROCS for system services is calculated from the same system reserved CPU values and delivered through the same kubelet-auto-node-size service, so KubeletConfig is the consistent place for it.
 
 A separate CR would also lose per-pool configuration via `machineConfigPoolSelector`, which both ContainerRuntimeConfig and KubeletConfig already support. Per-pool control matters here because master and worker nodes may have different node sizes and different system reserved allocations.
 
